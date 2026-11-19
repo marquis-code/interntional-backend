@@ -136,6 +136,10 @@ export class UsersService {
     return newUser.save();
   }
 
+  async deleteUser(id: string): Promise<void> {
+    await this.userModel.findByIdAndDelete(id).exec();
+  }
+
   async getUserDashboardStats(userId: string) {
     // In a real scenario, this would query multiple collections.
     // For now, return aggregate stats to get the frontend unblocked.
@@ -181,14 +185,19 @@ export class UsersService {
     }).select('-passwordHash').lean().exec();
   }
 
-  async approveUser(id: string): Promise<UserDocument | null> {
+  async approveUser(id: string, reviewer?: string): Promise<any> {
     const userToApprove = await this.userModel.findById(id).exec();
     if (!userToApprove) return null;
 
+    // Approval unlocks the account. It must NOT start a subscription timer:
+    // students choose and pay for a plan only after this point.
     let updateData: any = {
       status: UserStatus.APPROVED,
-      subscriptionStartDate: new Date(),
+      verificationReviewedAt: new Date(),
     };
+    if (reviewer) {
+      updateData.verificationReviewedBy = reviewer;
+    }
 
     let setupToken: string | undefined;
 
@@ -205,30 +214,54 @@ export class UsersService {
       id,
       { $set: updateData },
       { new: true }
-    ).exec();
+    ).select('-passwordHash').exec();
 
+    let approvalEmailSent: boolean | undefined;
     if (user) {
-      await this.emailService.sendAccountApprovedEmail(user.email, user.firstName, setupToken, user.role === UserRole.INTERN_MEMBER ? 'intern' : 'universe');
+      const source = user.universityId ? 'universe' : 'intern';
+      approvalEmailSent = await this.emailService.sendAccountApprovedEmail(
+        user.email,
+        user.firstName,
+        setupToken,
+        source,
+      );
       await this.notificationsService.create({
         userId: user._id.toString(),
         title: 'Application Approved! 🎉',
-        message: 'Congratulations! Your verification has been approved. You now have full access to your ecosystem.',
+        message:
+          'Your verification has been approved. Sign in and choose a subscription plan to activate your access.',
         type: 'APPROVAL',
-        link: '/dashboard/overview',
+        link: '/dashboard/pricing',
       }).catch((err) => this.logger.error(`Notification error on approval: ${err.message}`));
     }
-    return user;
+
+    if (!user) return null;
+    return Object.assign(user.toObject(), { approvalEmailSent: approvalEmailSent === true });
   }
 
-  async rejectUser(id: string): Promise<UserDocument | null> {
+  async rejectUser(id: string, reviewer?: string, reason?: string): Promise<any> {
+    const update: any = {
+      status: UserStatus.REJECTED,
+      verificationReviewedAt: new Date(),
+    };
+    if (reviewer) update.verificationReviewedBy = reviewer;
+    if (reason) update.verificationRejectionReason = reason;
+
     const user = await this.userModel.findByIdAndUpdate(
       id,
-      { $set: { status: UserStatus.REJECTED } },
+      { $set: update },
       { new: true }
-    ).exec();
+    ).select('-passwordHash').exec();
 
+    let rejectionEmailSent: boolean | undefined;
     if (user) {
-      await this.emailService.sendAccountRejectedEmail(user.email, user.firstName);
+      const source = user.universityId ? 'universe' : 'intern';
+      rejectionEmailSent = await this.emailService.sendAccountRejectedEmail(
+        user.email,
+        user.firstName,
+        source,
+        reason,
+      );
       await this.notificationsService.create({
         userId: user._id.toString(),
         title: 'Application Status Update',
@@ -236,7 +269,11 @@ export class UsersService {
         type: 'APPROVAL',
       }).catch((err) => this.logger.error(`Notification error on rejection: ${err.message}`));
     }
-    return user;
+
+    if (!user) return null;
+    return Object.assign(user.toObject(), {
+      rejectionEmailSent: rejectionEmailSent === true,
+    });
   }
 
   async updateRole(id: string, role: UserRole): Promise<UserDocument> {

@@ -80,6 +80,18 @@ export class User {
   @Prop({ required: true })
   verificationFileUrl: string; // URL to the uploaded ID/Letter
 
+  @Prop({ required: false })
+  verificationDocumentType: string; // Student ID, fees receipt, course registration form, etc.
+
+  @Prop({ type: Date, default: null })
+  verificationReviewedAt: Date;
+
+  @Prop({ required: false })
+  verificationReviewedBy: string;
+
+  @Prop({ required: false })
+  verificationRejectionReason: string;
+
   @Prop({ default: null })
   subscriptionStartDate: Date;
 

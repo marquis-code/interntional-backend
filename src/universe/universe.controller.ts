@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Patch, Delete, Body, Param } from '@nestjs/common';
+import { Controller, Get, Post, Patch, Delete, Body, Param, Query } from '@nestjs/common';
 import { UniverseService } from './universe.service';
 
 @Controller('universe')
@@ -12,7 +12,9 @@ export class UniverseController {
   @Delete('universities/:id') deleteUniversity(@Param('id') id: string) { return this.universeService.deleteUniversity(id); }
 
   // --- Programmes ---
-  @Get('programmes') getProgrammes() { return this.universeService.getProgrammes(); }
+  @Get('programmes') getProgrammes(@Query('universityId') universityId?: string) {
+    return this.universeService.getProgrammes(universityId);
+  }
   @Post('programmes') createProgramme(@Body() data: any) { return this.universeService.createProgramme(data); }
   @Patch('programmes/:id') updateProgramme(@Param('id') id: string, @Body() data: any) { return this.universeService.updateProgramme(id, data); }
   @Delete('programmes/:id') deleteProgramme(@Param('id') id: string) { return this.universeService.deleteProgramme(id); }

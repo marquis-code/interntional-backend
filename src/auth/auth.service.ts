@@ -1,4 +1,13 @@
-import { Injectable, UnauthorizedException, BadRequestException, Inject } from '@nestjs/common';
+import {
+  Injectable,
+  UnauthorizedException,
+  BadRequestException,
+  ServiceUnavailableException,
+  HttpException,
+  HttpStatus,
+  Logger,
+  Inject,
+} from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcrypt';
 import { Types } from 'mongoose';
@@ -6,26 +15,157 @@ import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import type { Cache } from 'cache-manager';
 import { UsersService } from '../users/users.service';
 import { EmailService } from '../utils/email.service';
+import { UniverseService } from '../universe/universe.service';
 import { RegisterDto, LoginDto, SetupPasswordDto } from './auth.dto';
 
-import { PaymentsService } from '../payments/payments.service';
-import { SubscriptionsService } from '../subscriptions/subscriptions.service';
+
+const OTP_TTL_MS = 10 * 60 * 1000;
+const OTP_RESEND_COOLDOWN_MS = 30 * 1000;
+const OTP_RATE_WINDOW_MS = 10 * 60 * 1000;
+const OTP_MAX_PER_WINDOW = 5;
 
 @Injectable()
 export class AuthService {
+  private readonly logger = new Logger(AuthService.name);
+
   constructor(
     private usersService: UsersService,
     private jwtService: JwtService,
     private emailService: EmailService,
-    private paymentsService: PaymentsService,
-    private subscriptionsService: SubscriptionsService,
+    private universeService: UniverseService,
     @Inject(CACHE_MANAGER) private cacheManager: Cache,
   ) {}
 
+  private normalizeEmail(email: string): string {
+    return (email || '').toLowerCase().trim();
+  }
+
+  private assertValidEmail(email: string): void {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      throw new BadRequestException('Please enter a valid email address.');
+    }
+  }
+
+  /**
+   * Prevent a single address from burning through the email provider's quota
+   * and give the user a clear 429 instead of a fake "sent" response.
+   */
+  private async assertOtpSendAllowed(email: string): Promise<void> {
+    const lastSentAt = await this.cacheManager.get<number>(`otp_last_sent_${email}`);
+    if (lastSentAt) {
+      const elapsed = Date.now() - lastSentAt;
+      if (elapsed < OTP_RESEND_COOLDOWN_MS) {
+        const retryIn = Math.ceil((OTP_RESEND_COOLDOWN_MS - elapsed) / 1000);
+        throw new HttpException(
+          `Please wait ${retryIn}s before requesting another verification code.`,
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      }
+    }
+
+    const count = (await this.cacheManager.get<number>(`otp_send_count_${email}`)) || 0;
+    if (count >= OTP_MAX_PER_WINDOW) {
+      throw new HttpException(
+        'Too many verification codes requested for this email. Please try again in 10 minutes.',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+    await this.cacheManager.set(`otp_send_count_${email}`, count + 1, OTP_RATE_WINDOW_MS);
+  }
+
+  private async markOtpSent(email: string): Promise<void> {
+    await this.cacheManager.set(`otp_last_sent_${email}`, Date.now(), OTP_RESEND_COOLDOWN_MS);
+  }
+
+  private otpDeliveryFailure(kind: string, error: unknown): ServiceUnavailableException {
+    const message = error instanceof Error ? error.message : String(error || '');
+    const quotaHit = /quota|rate.?limit|too many|429/i.test(message);
+    this.logger.error(
+      `Failed to deliver ${kind}: ${message}`,
+      error instanceof Error ? error.stack : undefined,
+    );
+
+    return new ServiceUnavailableException(
+      quotaHit
+        ? `We couldn't send the ${kind} because our email service has reached its sending limit. Please try again later or contact support@medlabconvo.com.`
+        : `We couldn't send the ${kind} right now. Please try again in a moment or contact support@medlabconvo.com.`,
+    );
+  }
+
   async register(registerDto: RegisterDto) {
-    const existingUser = await this.usersService.findByEmail(registerDto.email);
+    const email = this.normalizeEmail(registerDto.email);
+    this.assertValidEmail(email);
+
+    const existingUser = await this.usersService.findByEmail(email);
     if (existingUser) {
       throw new BadRequestException('User with this email already exists');
+    }
+
+    const source: 'intern' | 'universe' =
+      registerDto.source ||
+      (registerDto.universityId || registerDto.programmeId ? 'universe' : 'intern');
+    const isUniverseRegistration =
+      source === 'universe' || Boolean(registerDto.universityId || registerDto.programmeId);
+
+    let universityId: Types.ObjectId | undefined;
+    let programmeId: Types.ObjectId | undefined;
+
+    // A Universe application is only valid when the university and programme
+    // both exist *and* the programme belongs to that university.
+    if (isUniverseRegistration) {
+      if (!registerDto.universityId || !registerDto.programmeId) {
+        throw new BadRequestException('Please select both your university and programme.');
+      }
+
+      const university = await this.universeService.findActiveUniversity(registerDto.universityId);
+      if (!university) {
+        throw new BadRequestException(
+          'The selected university is invalid or no longer available. Please choose another.',
+        );
+      }
+
+      const programme = await this.universeService.findActiveProgramme(registerDto.programmeId);
+      if (!programme) {
+        throw new BadRequestException(
+          'The selected programme is invalid or no longer available. Please choose another.',
+        );
+      }
+
+      if (programme.universityId?.toString() !== university._id.toString()) {
+        throw new BadRequestException(
+          'The selected programme does not belong to the selected university. Please choose them again.',
+        );
+      }
+
+      universityId = university._id;
+      programmeId = programme._id;
+    }
+
+    const allowedDocumentTypes: Record<'universe' | 'intern', string[]> = {
+      universe: [
+        'STUDENT_ID',
+        'SCHOOL_FEES_RECEIPT',
+        'COURSE_REGISTRATION_FORM',
+        'ADMISSION_LETTER',
+        'OTHER',
+      ],
+      intern: [
+        'INTERNSHIP_POSTING_LETTER',
+        'PROVISIONAL_LICENSE',
+        'DEGREE_ATTESTATION',
+        'HOSPITAL_ID',
+        'OTHER_PROFESSIONAL',
+      ],
+    };
+    const verificationDocumentType = (registerDto.verificationDocumentType || '').trim();
+
+    if (!verificationDocumentType) {
+      throw new BadRequestException(
+        'Please select the type of verification document you uploaded.',
+      );
+    }
+    if (!allowedDocumentTypes[source].includes(verificationDocumentType)) {
+      throw new BadRequestException('Please select a valid verification document type.');
     }
 
     let passwordHash: string | undefined;
@@ -37,43 +177,25 @@ export class AuthService {
     const user = await this.usersService.create({
       firstName: registerDto.firstName,
       lastName: registerDto.lastName,
-      email: registerDto.email,
+      email,
       passwordHash,
       verificationFileUrl: registerDto.verificationFileUrl,
+      verificationDocumentType: verificationDocumentType || undefined,
       country: registerDto.country,
       phoneNumber: registerDto.phoneNumber,
       professionalBackground: registerDto.professionalBackground,
       department: registerDto.professionalBackground as any, // Mapped so it shows up correctly in Admin Dashboard
-      universityId: registerDto.universityId ? new Types.ObjectId(registerDto.universityId) : undefined,
-      programmeId: registerDto.programmeId ? new Types.ObjectId(registerDto.programmeId) : undefined,
-      activeSubscription: registerDto.planId ? new Types.ObjectId(registerDto.planId) : undefined,
+      universityId,
+      programmeId,
     });
 
-    await this.emailService.sendApplicationReceivedEmail(user.email, user.firstName);
+    // Both platforms verify the applicant before any subscription payment.
+    // The plan is chosen after approval from the Subscription page.
+    await this.emailService.sendApplicationReceivedEmail(user.email, user.firstName, source);
 
-    let authorization_url: string | undefined = undefined;
-
-    if (registerDto.planId) {
-      try {
-        const plan = await this.subscriptionsService.findById(registerDto.planId);
-        if (plan && plan.price > 0) {
-          const paymentRes = await this.paymentsService.initializePayment(
-            user._id.toString(),
-            registerDto.planId,
-            user.email,
-            registerDto.callbackUrl || 'http://localhost:3000/verification'
-          );
-          authorization_url = paymentRes.authorization_url;
-        }
-      } catch (error) {
-        console.error('Failed to initialize payment during registration', error);
-        // We still let registration succeed
-      }
-    }
-
-    return { 
+    return {
       message: 'Registration successful. Account is pending approval.',
-      authorization_url 
+      authorization_url: undefined,
     };
   }
 
@@ -107,32 +229,62 @@ export class AuthService {
       throw new UnauthorizedException('Account is pending approval or rejected.');
     }
 
-    // Generate 6-digit OTP code and store in cache for 10 minutes
     const isTestUser = normalizedEmail.startsWith('test_') && normalizedEmail.endsWith('@convo.com');
-    const otp = isTestUser ? '123456' : Math.floor(100000 + Math.random() * 900000).toString();
-    await this.cacheManager.set(`login_otp_${normalizedEmail}`, otp, 10 * 60 * 1000);
-
-    // Send OTP email
     if (!isTestUser) {
-      await this.emailService.sendLoginOtpEmail(normalizedEmail, user.firstName, otp, loginDto.source || 'intern');
+      await this.assertOtpSendAllowed(normalizedEmail);
+    }
+
+    // Generate 6-digit OTP code and store in cache for 10 minutes
+    const otp = isTestUser ? '123456' : Math.floor(100000 + Math.random() * 900000).toString();
+    await this.cacheManager.set(`login_otp_${normalizedEmail}`, otp, OTP_TTL_MS);
+    await this.cacheManager.del(`login_otp_attempts_${normalizedEmail}`);
+
+    // Send OTP email. Unlike notifications, this must not fail silently.
+    if (!isTestUser) {
+      try {
+        await this.emailService.sendLoginOtpEmail(
+          normalizedEmail,
+          user.firstName,
+          otp,
+          loginDto.source || 'intern',
+        );
+        await this.markOtpSent(normalizedEmail);
+        await this.cacheManager.del(`login_otp_attempts_${normalizedEmail}`);
+      } catch (error) {
+        await this.cacheManager.del(`login_otp_${normalizedEmail}`);
+        throw this.otpDeliveryFailure('verification code', error);
+      }
     }
 
     return {
       requireOtp: true,
       message: 'A 6-digit verification code has been sent to your email.',
       email: normalizedEmail,
+      expiresIn: OTP_TTL_MS / 1000,
     };
   }
 
   async verifyLoginOtp(email: string, otp: string) {
-    const normalizedEmail = email.toLowerCase().trim();
-    const cachedOtp = await this.cacheManager.get<string>(`login_otp_${normalizedEmail}`);
+    const normalizedEmail = this.normalizeEmail(email);
+    const otpKey = `login_otp_${normalizedEmail}`;
+    const attemptsKey = `login_otp_attempts_${normalizedEmail}`;
+    const attempts = (await this.cacheManager.get<number>(attemptsKey)) || 0;
 
-    if (!cachedOtp || cachedOtp !== otp) {
+    if (attempts >= 5) {
+      await this.cacheManager.del(otpKey);
+      throw new BadRequestException(
+        'Too many incorrect attempts. Please request a new verification code.',
+      );
+    }
+
+    const cachedOtp = await this.cacheManager.get<string>(otpKey);
+    if (!cachedOtp || cachedOtp !== (otp || '').trim()) {
+      await this.cacheManager.set(attemptsKey, attempts + 1, OTP_TTL_MS);
       throw new BadRequestException('Invalid or expired verification code. Please try again or request a new code.');
     }
 
-    await this.cacheManager.del(`login_otp_${normalizedEmail}`);
+    await this.cacheManager.del(otpKey);
+    await this.cacheManager.del(attemptsKey);
 
     const user = await this.usersService.findByEmail(normalizedEmail);
     if (!user) throw new UnauthorizedException('User not found.');
@@ -163,7 +315,9 @@ export class AuthService {
   }
 
   async resendLoginOtp(email: string, source: 'intern' | 'universe' = 'intern') {
-    const normalizedEmail = email.toLowerCase().trim();
+    const normalizedEmail = this.normalizeEmail(email);
+    this.assertValidEmail(normalizedEmail);
+
     const user = await this.usersService.findByEmail(normalizedEmail);
     if (!user) {
       throw new BadRequestException('User not found.');
@@ -173,14 +327,24 @@ export class AuthService {
       throw new UnauthorizedException('Account is pending approval or rejected.');
     }
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    await this.cacheManager.set(`login_otp_${normalizedEmail}`, otp, 10 * 60 * 1000);
+    await this.assertOtpSendAllowed(normalizedEmail);
 
-    await this.emailService.sendLoginOtpEmail(normalizedEmail, user.firstName, otp, source);
+    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    await this.cacheManager.set(`login_otp_${normalizedEmail}`, otp, OTP_TTL_MS);
+
+    try {
+      await this.emailService.sendLoginOtpEmail(normalizedEmail, user.firstName, otp, source);
+      await this.markOtpSent(normalizedEmail);
+      await this.cacheManager.del(`login_otp_attempts_${normalizedEmail}`);
+    } catch (error) {
+      await this.cacheManager.del(`login_otp_${normalizedEmail}`);
+      throw this.otpDeliveryFailure('verification code', error);
+    }
 
     return {
       success: true,
       message: 'A new 6-digit verification code has been sent to your email.',
+      expiresIn: OTP_TTL_MS / 1000,
     };
   }
 
@@ -191,29 +355,69 @@ export class AuthService {
   }
 
   async sendOtp(email: string, firstName: string, source: 'intern' | 'universe' = 'intern') {
-    const existingUser = await this.usersService.findByEmail(email);
+    const normalizedEmail = this.normalizeEmail(email);
+    this.assertValidEmail(normalizedEmail);
+
+    const existingUser = await this.usersService.findByEmail(normalizedEmail);
     if (existingUser) {
       throw new BadRequestException('User with this email already exists');
     }
 
-    const otp = Math.floor(1000 + Math.random() * 9000).toString();
-    await this.cacheManager.set(`otp_${email}`, otp, 10 * 60 * 1000); // 10 minutes
+    await this.assertOtpSendAllowed(normalizedEmail);
 
-    await this.emailService.sendOtpEmail(email, firstName, otp, source);
-    return { message: 'OTP sent to email.' };
+    const otp = Math.floor(1000 + Math.random() * 9000).toString();
+    await this.cacheManager.set(`otp_${normalizedEmail}`, otp, OTP_TTL_MS);
+    await this.cacheManager.del(`otp_attempts_${normalizedEmail}`);
+
+    try {
+      await this.emailService.sendOtpEmail(
+        normalizedEmail,
+        firstName?.trim() || 'there',
+        otp,
+        source,
+      );
+      await this.markOtpSent(normalizedEmail);
+    } catch (error) {
+      // The code was never delivered, so it must not remain verifiable.
+      await this.cacheManager.del(`otp_${normalizedEmail}`);
+      throw this.otpDeliveryFailure('verification code', error);
+    }
+
+    return {
+      message: 'OTP sent to email.',
+      email: normalizedEmail,
+      expiresIn: OTP_TTL_MS / 1000,
+    };
   }
 
   async verifyOtp(email: string, otp: string) {
-    const cachedOtp = await this.cacheManager.get(`otp_${email}`);
-    if (cachedOtp === otp) {
+    const normalizedEmail = this.normalizeEmail(email);
+    const code = (otp || '').trim();
+    const otpKey = `otp_${normalizedEmail}`;
+    const attemptsKey = `otp_attempts_${normalizedEmail}`;
+    const attempts = (await this.cacheManager.get<number>(attemptsKey)) || 0;
+
+    if (attempts >= 5) {
+      await this.cacheManager.del(otpKey);
+      throw new BadRequestException(
+        'Too many incorrect attempts. Please request a new verification code.',
+      );
+    }
+
+    const cachedOtp = await this.cacheManager.get<string>(otpKey);
+    if (cachedOtp && cachedOtp === code) {
+      await this.cacheManager.del(attemptsKey);
       // Don't delete immediately, let it expire so they can resubmit registration form using the same verified email if registration fails
       return { success: true, emailVerified: true };
     }
-    throw new BadRequestException('Invalid or expired OTP.');
+
+    await this.cacheManager.set(attemptsKey, attempts + 1, OTP_TTL_MS);
+    throw new BadRequestException('Invalid or expired OTP. Please request a new code.');
   }
 
   async forgotPassword(email: string, source: 'intern' | 'universe' = 'intern') {
-    const user = await this.usersService.findByEmail(email);
+    const normalizedEmail = this.normalizeEmail(email);
+    const user = await this.usersService.findByEmail(normalizedEmail);
     if (!user) {
       // Don't throw an error to prevent email enumeration, just return a success message
       return { message: 'If that email exists, a reset link has been sent.' };
@@ -223,7 +427,7 @@ export class AuthService {
     const expires = new Date();
     expires.setHours(expires.getHours() + 1); // 1 hour expiry
 
-    await this.usersService.setResetPasswordToken(email, token, expires);
+    await this.usersService.setResetPasswordToken(normalizedEmail, token, expires);
     await this.emailService.sendPasswordResetEmail(user.email, user.firstName, token, source);
 
     return { message: 'If that email exists, a reset link has been sent.' };
@@ -294,28 +498,54 @@ export class AuthService {
       throw new UnauthorizedException('Access denied. Insufficient privileges.');
     }
 
-    // Generate 6-digit OTP and cache it for 10 minutes
     const isTestAdmin = normalizedEmail === 'test_moderator@medlabconvo.com';
-    const otp = isTestAdmin ? '123456' : Math.floor(100000 + Math.random() * 900000).toString();
-    await this.cacheManager.set(`admin_otp_${normalizedEmail}`, otp, 10 * 60 * 1000);
-
     if (!isTestAdmin) {
-      await this.emailService.sendAdminLoginOtpEmail(normalizedEmail, user.firstName, otp);
+      await this.assertOtpSendAllowed(normalizedEmail);
     }
 
-    return { message: 'OTP sent to your email. Please verify to continue.', email: normalizedEmail };
+    // Generate 6-digit OTP and cache it for 10 minutes
+    const otp = isTestAdmin ? '123456' : Math.floor(100000 + Math.random() * 900000).toString();
+    await this.cacheManager.set(`admin_otp_${normalizedEmail}`, otp, OTP_TTL_MS);
+    await this.cacheManager.del(`admin_otp_attempts_${normalizedEmail}`);
+
+    if (!isTestAdmin) {
+      try {
+        await this.emailService.sendAdminLoginOtpEmail(normalizedEmail, user.firstName, otp);
+        await this.markOtpSent(normalizedEmail);
+        await this.cacheManager.del(`admin_otp_attempts_${normalizedEmail}`);
+      } catch (error) {
+        await this.cacheManager.del(`admin_otp_${normalizedEmail}`);
+        throw this.otpDeliveryFailure('admin verification code', error);
+      }
+    }
+
+    return {
+      message: 'OTP sent to your email. Please verify to continue.',
+      email: normalizedEmail,
+      expiresIn: OTP_TTL_MS / 1000,
+    };
   }
 
   /** Step 2: Verify admin OTP, issue JWT */
   async adminVerifyOtp(email: string, otp: string) {
-    const normalizedEmail = email.toLowerCase().trim();
-    const cachedOtp = await this.cacheManager.get<string>(`admin_otp_${normalizedEmail}`);
+    const normalizedEmail = this.normalizeEmail(email);
+    const otpKey = `admin_otp_${normalizedEmail}`;
+    const attemptsKey = `admin_otp_attempts_${normalizedEmail}`;
+    const attempts = (await this.cacheManager.get<number>(attemptsKey)) || 0;
 
-    if (!cachedOtp || cachedOtp !== otp) {
+    if (attempts >= 5) {
+      await this.cacheManager.del(otpKey);
+      throw new BadRequestException('Too many incorrect attempts. Please request a new OTP.');
+    }
+
+    const cachedOtp = await this.cacheManager.get<string>(otpKey);
+    if (!cachedOtp || cachedOtp !== (otp || '').trim()) {
+      await this.cacheManager.set(attemptsKey, attempts + 1, OTP_TTL_MS);
       throw new BadRequestException('Invalid or expired OTP.');
     }
 
-    await this.cacheManager.del(`admin_otp_${normalizedEmail}`);
+    await this.cacheManager.del(otpKey);
+    await this.cacheManager.del(attemptsKey);
 
     const user = await this.usersService.findByEmail(normalizedEmail);
     if (!user) throw new UnauthorizedException('User not found.');
@@ -366,13 +596,28 @@ export class AuthService {
       throw new UnauthorizedException('Access denied. Insufficient privileges.');
     }
 
+    const isTestAdmin = normalizedEmail === 'test_moderator@medlabconvo.com';
+    if (!isTestAdmin) {
+      await this.assertOtpSendAllowed(normalizedEmail);
+    }
+
     // Generate 6-digit OTP and cache it for 10 minutes
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    await this.cacheManager.set(`admin_otp_${normalizedEmail}`, otp, 10 * 60 * 1000);
+    const otp = isTestAdmin ? '123456' : Math.floor(100000 + Math.random() * 900000).toString();
+    await this.cacheManager.set(`admin_otp_${normalizedEmail}`, otp, OTP_TTL_MS);
+    await this.cacheManager.del(`admin_otp_attempts_${normalizedEmail}`);
 
-    await this.emailService.sendAdminLoginOtpEmail(normalizedEmail, user.firstName, otp);
+    if (!isTestAdmin) {
+      try {
+        await this.emailService.sendAdminLoginOtpEmail(normalizedEmail, user.firstName, otp);
+        await this.markOtpSent(normalizedEmail);
+        await this.cacheManager.del(`admin_otp_attempts_${normalizedEmail}`);
+      } catch (error) {
+        await this.cacheManager.del(`admin_otp_${normalizedEmail}`);
+        throw this.otpDeliveryFailure('admin verification code', error);
+      }
+    }
 
-    return { message: 'A new OTP has been sent to your email.' };
+    return { message: 'A new OTP has been sent to your email.', expiresIn: OTP_TTL_MS / 1000 };
   }
 
   /** Admin forgot password — sends reset link to admin email */

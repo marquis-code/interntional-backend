@@ -2,15 +2,152 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Resend } from 'resend';
 import { buildEmailTemplate } from './email-template';
 
+/**
+ * Thrown when an email could not be delivered by any configured provider.
+ * Callers that must not silently succeed (OTP flows) should let this bubble up.
+ */
+export class EmailDeliveryError extends Error {
+  constructor(
+    message: string,
+    public readonly provider: string = 'resend',
+    public readonly code?: string,
+  ) {
+    super(message);
+    this.name = 'EmailDeliveryError';
+  }
+}
+
+interface MailPayload {
+  to: string;
+  subject: string;
+  html: string;
+  text?: string;
+  replyTo?: string;
+}
+
 @Injectable()
 export class EmailService {
   private readonly logger = new Logger(EmailService.name);
   private resend: Resend;
   private readonly fromEmail = process.env.EMAIL_FROM || 'Medlabconvo <noreply@medlabconvo.com>';
+  private readonly replyTo = process.env.EMAIL_REPLY_TO || 'support@medlabconvo.com';
 
   constructor() {
     // In production, use process.env.RESEND_API_KEY
     this.resend = new Resend(process.env.RESEND_API_KEY || process.env.RESEND_API || 're_dummy_key');
+  }
+
+  /**
+   * Convert the HTML body into a readable plain-text alternative. A text part
+   * materially improves deliverability (and is required by some filters).
+   */
+  private htmlToText(html: string): string {
+    return html
+      .replace(/<style[\s\S]*?<\/style>/gi, '')
+      .replace(/<script[\s\S]*?<\/script>/gi, '')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/(p|div|h1|h2|h3|tr)>/gi, '\n')
+      .replace(/<[^>]+>/g, '')
+      .replace(/&nbsp;/g, ' ')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  private async sendViaBrevo(mail: MailPayload, text: string): Promise<void> {
+    const apiKey = process.env.BREVO_API_KEY;
+    if (!apiKey) throw new Error('BREVO_API_KEY is not configured');
+
+    const response = await fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      headers: {
+        'api-key': apiKey,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        sender: {
+          name: 'Medlabconvo',
+          email: process.env.BREVO_SENDER_EMAIL || 'noreply@medlabconvo.com',
+        },
+        to: [{ email: mail.to }],
+        replyTo: { email: mail.replyTo || this.replyTo },
+        subject: mail.subject,
+        htmlContent: mail.html,
+        textContent: text,
+      }),
+    });
+
+    if (!response.ok) {
+      const body = await response.text().catch(() => '');
+      throw new EmailDeliveryError(
+        `Brevo rejected the email (${response.status}): ${body.slice(0, 300)}`,
+        'brevo',
+        String(response.status),
+      );
+    }
+  }
+
+  /**
+   * Deliver an email through Resend, falling back to Brevo when configured.
+   * Throws EmailDeliveryError when every provider fails, so callers can decide
+   * whether the failure is fatal (OTP) or should only be logged (notifications).
+   */
+  private async deliver(mail: MailPayload, context = 'email'): Promise<void> {
+    const text = mail.text || this.htmlToText(mail.html);
+    let lastError: any = null;
+
+    try {
+      const { data, error } = await this.resend.emails.send({
+        from: this.fromEmail,
+        to: mail.to,
+        subject: mail.subject,
+        html: mail.html,
+        text,
+        replyTo: mail.replyTo || this.replyTo,
+      });
+
+      if (error) {
+        throw new EmailDeliveryError(
+          error.message || 'Resend rejected the email',
+          'resend',
+          (error as any).name,
+        );
+      }
+      if (!data?.id) {
+        throw new EmailDeliveryError('Resend returned no message id', 'resend', 'no_message_id');
+      }
+
+      this.logger.log(`[${context}] Email accepted by Resend for ${mail.to} (id=${data.id})`);
+      return;
+    } catch (error: any) {
+      lastError = error;
+      this.logger.error(
+        `[${context}] Resend delivery failed for ${mail.to}: ${error?.message || error}`,
+      );
+    }
+
+    if (process.env.BREVO_API_KEY) {
+      try {
+        await this.sendViaBrevo(mail, text);
+        this.logger.log(`[${context}] Email accepted by Brevo fallback for ${mail.to}`);
+        return;
+      } catch (error: any) {
+        lastError = error;
+        this.logger.error(
+          `[${context}] Brevo fallback failed for ${mail.to}: ${error?.message || error}`,
+        );
+      }
+    }
+
+    throw (
+      lastError ||
+      new EmailDeliveryError(`Unable to deliver ${context} email to ${mail.to}`, 'unknown')
+    );
   }
 
   async sendApplicationReceivedEmail(email: string, firstName: string, source: 'intern' | 'universe' = 'intern') {
@@ -19,16 +156,12 @@ export class EmailService {
       <h2 style="color: #1f2937; margin-bottom: 20px;">Hello ${firstName},</h2>
       <p style="margin-bottom: 15px;">Thank you for applying to join our community.</p>
       <p style="margin-bottom: 15px;">Our admin team is currently reviewing your profile to ensure it meets our community guidelines. We will get back to you within 24-48 hours with an update.</p>
+      <p style="margin-bottom: 15px;">Your uploaded document will be checked manually. If approved, you will receive a separate email with your next steps. Subscription payment is only requested after your verification has been approved.</p>
     `;
     const html = buildEmailTemplate(title, bodyContent, source);
 
     try {
-      await this.resend.emails.send({
-        from: this.fromEmail,
-        to: email,
-        subject: title,
-        html,
-      });
+      await this.deliver({ to: email, subject: title, html });
       this.logger.log(`Application received email sent to ${email}`);
     } catch (error) {
       this.logger.error(`Failed to send email to ${email}`, error);
@@ -37,7 +170,7 @@ export class EmailService {
 
   async sendAccountApprovedEmail(email: string, firstName: string, token?: string, source: 'intern' | 'universe' = 'intern') {
     const primaryColor = '#27628C'; // Convo brand color
-    const title = '🎉 You are In! Welcome Aboard';
+    const title = '🎉 Your verification is approved';
     
     let bodyContent = '';
     
@@ -48,6 +181,7 @@ export class EmailService {
         <h2 style="color: #1f2937; margin-bottom: 20px;">Congratulations ${firstName}!</h2>
         <p style="margin-bottom: 15px;">Your account has been officially approved by our admin team.</p>
         <p style="margin-bottom: 25px;">To finalize your registration and access your dashboard, please click the secure link below to set up your password:</p>
+        <p style="margin-bottom: 20px;">After setting your password, sign in and choose a subscription plan to activate your access.</p>
         <div style="text-align: center; margin-bottom: 30px;">
           <a href="${setupUrl}" style="background-color: ${primaryColor}; color: white; padding: 14px 28px; text-decoration: none; border-radius: 8px; font-weight: bold; font-size: 16px; display: inline-block; box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);">Set Up My Password</a>
         </div>
@@ -55,13 +189,14 @@ export class EmailService {
         <p style="margin-top: 30px;">Welcome aboard!</p>
       `;
     } else {
-      const loginUrl = `${source === 'intern' ? 'https://interntional.medlabconvo.com' : 'https://universe.medlabconvo.com'}/login`;
+      const baseUrl = source === 'universe' ? 'https://universe.medlabconvo.com' : 'https://interntional.medlabconvo.com';
+      const loginUrl = `${baseUrl}/login?redirect=%2Fdashboard%2Fpricing`;
       bodyContent = `
         <h2 style="color: #1f2937; margin-bottom: 20px;">Congratulations ${firstName}!</h2>
-        <p style="margin-bottom: 15px;">Your account has been officially approved by our admin team.</p>
-        <p style="margin-bottom: 25px;">You can now log in to your dashboard using the email and password you created during registration.</p>
+        <p style="margin-bottom: 15px;">Your verification has been approved by our admin team.</p>
+        <p style="margin-bottom: 25px;">Sign in with the email and password you used during registration, then choose the subscription plan that fits you. Your access is activated after payment.</p>
         <div style="text-align: center; margin-bottom: 30px;">
-          <a href="${loginUrl}" style="background-color: ${primaryColor}; color: white; padding: 14px 28px; text-decoration: none; border-radius: 8px; font-weight: bold; font-size: 16px; display: inline-block; box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);">Log In Now</a>
+          <a href="${loginUrl}" style="background-color: ${primaryColor}; color: white; padding: 14px 28px; text-decoration: none; border-radius: 8px; font-weight: bold; font-size: 16px; display: inline-block; box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);">Sign In &amp; Choose a Plan</a>
         </div>
         <p style="margin-top: 30px;">Welcome aboard!</p>
       `;
@@ -69,38 +204,41 @@ export class EmailService {
     const html = buildEmailTemplate(title, bodyContent, source);
 
     try {
-      await this.resend.emails.send({
-        from: this.fromEmail,
-        to: email,
-        subject: title,
-        html,
-      });
+      await this.deliver({ to: email, subject: title, html });
       this.logger.log(`Account approved email sent to ${email}`);
+      return true;
     } catch (error) {
       this.logger.error(`Failed to send email to ${email}`, error);
+      return false;
     }
   }
 
-  async sendAccountRejectedEmail(email: string, firstName: string, source: 'intern' | 'universe' = 'intern') {
+  async sendAccountRejectedEmail(
+    email: string,
+    firstName: string,
+    source: 'intern' | 'universe' = 'intern',
+    reason?: string,
+  ) {
     const title = 'Update regarding your application';
+    const safeReason = reason
+      ? reason.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      : '';
     const bodyContent = `
       <h2 style="color: #1f2937; margin-bottom: 20px;">Hello ${firstName},</h2>
       <p style="margin-bottom: 15px;">Thank you for your interest in joining our community.</p>
       <p style="margin-bottom: 15px;">After carefully reviewing your application, we regret to inform you that we are unable to approve your account at this time. This is often because the information provided did not meet our current verification criteria.</p>
+      ${safeReason ? `<p style="margin-bottom: 15px; padding: 12px 16px; background: #fff7ed; border-left: 4px solid #f59e0b; border-radius: 4px;"><strong>Reviewer note:</strong> ${safeReason}</p>` : ''}
       <p style="margin-bottom: 15px;">If you believe this was an error, please reach out to our support team.</p>
     `;
     const html = buildEmailTemplate(title, bodyContent, source);
 
     try {
-      await this.resend.emails.send({
-        from: this.fromEmail,
-        to: email,
-        subject: title,
-        html,
-      });
+      await this.deliver({ to: email, subject: title, html });
       this.logger.log(`Account rejected email sent to ${email}`);
+      return true;
     } catch (error) {
       this.logger.error(`Failed to send email to ${email}`, error);
+      return false;
     }
   }
 
@@ -123,12 +261,7 @@ export class EmailService {
     const html = buildEmailTemplate(title, bodyContent, source);
 
     try {
-      await this.resend.emails.send({
-        from: this.fromEmail,
-        to: email,
-        subject: title,
-        html,
-      });
+      await this.deliver({ to: email, subject: title, html });
       this.logger.log(`Password reset email sent to ${email}`);
     } catch (error) {
       this.logger.error(`Failed to send password reset email to ${email}`, error);
@@ -151,7 +284,7 @@ export class EmailService {
     `;
     const html = buildEmailTemplate(title, bodyContent, source);
     try {
-      await this.resend.emails.send({ from: this.fromEmail, to: email, subject: title, html });
+      await this.deliver({ to: email, subject: title, html });
       this.logger.log(`Mentorship match email sent to mentee ${email}`);
     } catch (error) {
       this.logger.error(`Failed to send mentorship email to mentee ${email}`, error);
@@ -172,7 +305,7 @@ export class EmailService {
     `;
     const html = buildEmailTemplate(title, bodyContent, source);
     try {
-      await this.resend.emails.send({ from: this.fromEmail, to: email, subject: title, html });
+      await this.deliver({ to: email, subject: title, html });
       this.logger.log(`Mentorship match email sent to mentor ${email}`);
     } catch (error) {
       this.logger.error(`Failed to send mentorship email to mentor ${email}`, error);
@@ -198,12 +331,7 @@ export class EmailService {
     const html = buildEmailTemplate(title, bodyContent, source, cancelLink);
 
     try {
-      await this.resend.emails.send({
-        from: this.fromEmail,
-        to: email,
-        subject: title,
-        html,
-      });
+      await this.deliver({ to: email, subject: title, html });
       this.logger.log(`Subscription activated email sent to ${email}`);
     } catch (error) {
       this.logger.error(`Failed to send subscription activated email to ${email}`, error);
@@ -223,12 +351,7 @@ export class EmailService {
     const html = buildEmailTemplate(title, bodyContent, source, cancelLink);
 
     try {
-      await this.resend.emails.send({
-        from: this.fromEmail,
-        to: email,
-        subject: title,
-        html,
-      });
+      await this.deliver({ to: email, subject: title, html });
       this.logger.log(`Subscription reminder email sent to ${email}`);
     } catch (error) {
       this.logger.error(`Failed to send reminder email to ${email}`, error);
@@ -236,7 +359,8 @@ export class EmailService {
   }
 
   async sendOtpEmail(email: string, firstName: string, otp: string, source: 'intern' | 'universe' = 'intern') {
-    const title = 'Your Verification Code';
+    const brandName = source === 'universe' ? 'UniVerse' : 'InternTional';
+    const title = `${brandName} Email Verification Code`;
     const bodyContent = `
       <h2 style="color: #1f2937; margin-bottom: 20px;">Hello ${firstName},</h2>
       <p style="margin-bottom: 15px;">Please use the following 4-digit code to verify your email address. This code will expire in 10 minutes.</p>
@@ -248,15 +372,14 @@ export class EmailService {
     const html = buildEmailTemplate(title, bodyContent, source);
 
     try {
-      await this.resend.emails.send({
-        from: this.fromEmail,
-        to: email,
-        subject: title,
-        html,
-      });
+      await this.deliver(
+        { to: email, subject: `Your ${brandName} verification code is ${otp}`, html },
+        'registration-otp',
+      );
       this.logger.log(`OTP email sent to ${email}`);
     } catch (error) {
       this.logger.error(`Failed to send OTP email to ${email}`, error);
+      throw error;
     }
   }
 
@@ -274,12 +397,7 @@ export class EmailService {
     const html = buildEmailTemplate(title, bodyContent, source);
 
     try {
-      await this.resend.emails.send({
-        from: this.fromEmail,
-        to: email,
-        subject: title,
-        html,
-      });
+      await this.deliver({ to: email, subject: title, html });
       this.logger.log(`Upgrade reminder email sent to ${email}`);
     } catch (error) {
       this.logger.error(`Failed to send upgrade reminder to ${email}`, error);
@@ -299,15 +417,14 @@ export class EmailService {
     `;
     const html = buildEmailTemplate(title, bodyContent, 'intern');
     try {
-      await this.resend.emails.send({
-        from: this.fromEmail,
-        to: email,
-        subject: `[Admin] Your login verification code is ${otp}`,
-        html,
-      });
+      await this.deliver(
+        { to: email, subject: `[Admin] Your login verification code is ${otp}`, html },
+        'admin-login-otp',
+      );
       this.logger.log(`Admin login OTP sent to ${email}`);
     } catch (error) {
       this.logger.error(`Failed to send admin OTP to ${email}`, error);
+      throw error;
     }
   }
 
@@ -326,17 +443,15 @@ export class EmailService {
     `;
     const html = buildEmailTemplate(title, bodyContent, source);
     try {
-      await this.resend.emails.send({
-        from: this.fromEmail,
-        to: email,
-        subject: `Your ${brandName} verification code is ${otp}`,
-        html,
-      });
-      this.logger.log(`[AUTH OTP] Login verification code sent to ${email}: ${otp}`);
+      await this.deliver(
+        { to: email, subject: `Your ${brandName} verification code is ${otp}`, html },
+        'login-otp',
+      );
+      this.logger.log(`[AUTH OTP] Login verification code sent to ${email}`);
     } catch (error) {
       this.logger.error(`Failed to send login OTP to ${email}`, error);
-      // Fallback logging so development/testing is never blocked by Resend failures
-      this.logger.log(`[AUTH OTP FALLBACK] Verification code for ${email}: ${otp}`);
+      // Do not swallow this: a login with no delivered code must not report success.
+      throw error;
     }
   }
 
@@ -355,12 +470,7 @@ export class EmailService {
     `;
     const html = buildEmailTemplate(title, bodyContent, 'intern');
     try {
-      await this.resend.emails.send({
-        from: this.fromEmail,
-        to: email,
-        subject: 'Admin Portal — Password Reset Request',
-        html,
-      });
+      await this.deliver({ to: email, subject: 'Admin Portal — Password Reset Request', html });
       this.logger.log(`Admin password reset email sent to ${email}`);
     } catch (error) {
       this.logger.error(`Failed to send admin password reset email to ${email}`, error);
@@ -380,12 +490,7 @@ export class EmailService {
     `;
     const html = buildEmailTemplate(title, bodyContent, source);
     try {
-      await this.resend.emails.send({
-        from: this.fromEmail,
-        to: email,
-        subject: title,
-        html,
-      });
+      await this.deliver({ to: email, subject: title, html });
       this.logger.log(`Status update email sent to ${email}`);
     } catch (error) {
       this.logger.error(`Failed to send status update email to ${email}`, error);

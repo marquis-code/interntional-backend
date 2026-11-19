@@ -93,22 +93,37 @@ export class UsersController {
   // PATCH /users/:id/approve – approve a user and start their 24-month timer
   @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.MODERATOR)
   @Patch(':id/approve')
-  async approve(@Param('id') id: string) {
-    return this.usersService.approveUser(id);
+  async approve(@Param('id') id: string, @Request() req: any) {
+    return this.usersService.approveUser(id, req.user?.email);
+  }
+
+  // POST /users/:id/resend-approval – resend the approval email
+  @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.MODERATOR)
+  @Post(':id/resend-approval')
+  async resendApproval(@Param('id') id: string, @Request() req: any) {
+    return this.usersService.approveUser(id, req.user?.email);
   }
 
   // PATCH /users/:id/reject – reject a user
   @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.MODERATOR)
   @Patch(':id/reject')
-  async reject(@Param('id') id: string) {
-    return this.usersService.rejectUser(id);
+  async reject(
+    @Param('id') id: string,
+    @Request() req: any,
+    @Body('reason') reason?: string,
+  ) {
+    return this.usersService.rejectUser(id, req.user?.email, reason);
   }
 
   // PATCH /users/:id/revoke – revoke access
   @Roles(UserRole.SUPER_ADMIN, UserRole.ADMIN)
   @Patch(':id/revoke')
-  async revoke(@Param('id') id: string) {
-    return this.usersService.rejectUser(id);
+  async revoke(@Param('id') id: string, @Request() req: any) {
+    return this.usersService.rejectUser(
+      id,
+      req.user?.email,
+      'Access revoked by an administrator',
+    );
   }
 
   // PATCH /users/:id/role – change a user's role

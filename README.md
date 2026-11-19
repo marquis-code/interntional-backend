@@ -31,6 +31,68 @@
 $ npm install
 ```
 
+## Email delivery (OTP and login codes)
+
+Verification and login codes are sent through Resend. Resend accounts have a
+daily sending quota, so an exhausted quota would previously make the API reply
+"OTP sent" without delivering anything.
+
+- OTP/login endpoints now return **503** when no provider accepts the message,
+  instead of a false success.
+- Optional fallback: set `BREVO_API_KEY` (and `BREVO_SENDER_EMAIL`) in `.env` to
+  automatically retry through Brevo when Resend fails or is rate-limited.
+- `EMAIL_FROM` must use a domain verified in Resend, and `EMAIL_REPLY_TO`
+  defaults to `support@medlabconvo.com`.
+
+## Manual student verification (admin)
+
+Student applications are reviewed manually. The admin dashboard is the normal
+review surface, but the same actions can be performed directly against the
+backend with an admin JWT:
+
+```bash
+# List pending applications
+curl -H "Authorization: Bearer <admin-jwt>" \
+  https://api-interntional.medlabconvo.com/api/v1/users/pending
+
+# Inspect one applicant (includes verificationFileUrl and document type)
+curl -H "Authorization: Bearer <admin-jwt>" \
+  https://api-interntional.medlabconvo.com/api/v1/users/<userId>
+
+# Approve — sends the approval email
+curl -X PATCH -H "Authorization: Bearer <admin-jwt>" \
+  https://api-interntional.medlabconvo.com/api/v1/users/<userId>/approve
+
+# Resend the approval email (for example, if the provider was temporarily down)
+curl -X POST -H "Authorization: Bearer <admin-jwt>" \
+  https://api-interntional.medlabconvo.com/api/v1/users/<userId>/resend-approval
+
+# Reject — optional reviewer note is included in the email
+curl -X PATCH -H "Authorization: Bearer <admin-jwt>" \
+  -H "Content-Type: application/json" \
+  -d '{"reason":"The uploaded document is not readable."}' \
+  https://api-interntional.medlabconvo.com/api/v1/users/<userId>/reject
+```
+
+UniVerse applicants can submit a school ID card, current school-fees receipt,
+online course registration form, admission letter, or another school document.
+InternTional applicants can submit an internship posting letter, provisional
+licence, degree/attestation, hospital/lab ID, or another professional document.
+
+Applicants on **both** platforms are **not** asked to pay for a subscription
+until their document has been approved; after approval they sign in and choose
+a plan from the Subscription page.
+
+## UniVerse university/programme catalogue
+
+The registration dropdown is backed by MongoDB. To repair test data and seed the
+accredited MLS university list:
+
+```bash
+$ node seed-universe-real.js --dry-run   # preview changes
+$ node seed-universe-real.js             # apply (writes a JSON backup first)
+```
+
 ## Compile and run the project
 
 ```bash

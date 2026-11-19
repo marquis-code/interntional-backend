@@ -13,6 +13,7 @@ import { University, UniversitySchema, Programme, ProgrammeSchema, Student, Stud
     ]),
   ],
   controllers: [UniverseController],
-  providers: [UniverseService]
+  providers: [UniverseService],
+  exports: [UniverseService],
 })
 export class UniverseModule {}

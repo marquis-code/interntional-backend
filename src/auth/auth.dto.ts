@@ -4,6 +4,7 @@ export class RegisterDto {
   email: string;
   password?: string;
   verificationFileUrl: string;
+  verificationDocumentType?: string;
   country?: string;
   phoneNumber?: string;
   professionalBackground?: string;
@@ -11,6 +12,8 @@ export class RegisterDto {
   programmeId?: string;
   planId?: string;
   callbackUrl?: string;
+  source?: 'intern' | 'universe';
+  channels?: string[];
 }
 
 export class LoginDto {

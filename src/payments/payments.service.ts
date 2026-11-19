@@ -9,6 +9,17 @@ import { UsersService } from '../users/users.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { paginateQuery, PaginationParams } from '../utils/pagination.util';
 
+export const PAYSTACK_CHANNELS = [
+  'card',
+  'bank',
+  'bank_transfer',
+  'ussd',
+  'qr',
+  'mobile_money',
+] as const;
+
+export type PaystackChannel = (typeof PAYSTACK_CHANNELS)[number];
+
 @Injectable()
 export class PaymentsService {
   private paystackBaseUrl = 'https://api.paystack.co';
@@ -32,11 +43,29 @@ export class PaymentsService {
   }
 
   /**
-   * Initialize a Paystack transaction
+   * Initialize a Paystack transaction.
+   *
+   * `channels` lets the caller expose the payment methods the customer chose
+   * (card, bank transfer, USSD, QR, bank account, mobile money). When omitted
+   * every method enabled on the Paystack account is offered.
    */
-  async initializePayment(userId: string, subscriptionId: string, email: string, callbackUrl: string) {
+  async initializePayment(
+    userId: string,
+    subscriptionId: string,
+    email: string,
+    callbackUrl: string,
+    channels?: string[],
+  ) {
     // Get the subscription plan
     const plan = await this.subscriptionsService.findById(subscriptionId);
+
+    const requestedChannels = Array.isArray(channels)
+      ? channels.filter((channel): channel is PaystackChannel =>
+          PAYSTACK_CHANNELS.includes(channel as PaystackChannel),
+        )
+      : [];
+    const paymentChannels: PaystackChannel[] =
+      requestedChannels.length > 0 ? requestedChannels : [...PAYSTACK_CHANNELS];
 
     // Generate unique reference
     const reference = `INT_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
@@ -77,7 +106,7 @@ export class PaymentsService {
           amount: amountInKobo, // Amount in kobo
           reference,
           callback_url: callbackUrl,
-          channels: ['card', 'bank', 'ussd', 'qr', 'mobile_money', 'bank_transfer'],
+          channels: paymentChannels,
           metadata: {
             userId,
             subscriptionId,

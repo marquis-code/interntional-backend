@@ -22,7 +22,7 @@ export class PaymentsController {
   @Post('initialize')
   async initialize(
     @Req() req: any,
-    @Body() body: { subscriptionId: string; callbackUrl: string },
+    @Body() body: { subscriptionId: string; callbackUrl: string; channels?: string[] },
   ) {
     const userId = req.user.userId || req.user.sub || req.user._id;
     const email = req.user.email;
@@ -31,6 +31,7 @@ export class PaymentsController {
       body.subscriptionId,
       email,
       body.callbackUrl,
+      body.channels,
     );
   }
 
