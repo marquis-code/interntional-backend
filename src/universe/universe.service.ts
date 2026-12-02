@@ -52,7 +52,10 @@ export class UniverseService {
     const filter: any = {};
     if (universityId) {
       if (!Types.ObjectId.isValid(universityId)) return [];
-      filter.universityId = new Types.ObjectId(universityId);
+      filter.$or = [
+        { universityId: new Types.ObjectId(universityId) },
+        { appliesToAllUniversities: true },
+      ];
     }
     return this.programmeModel
       .find(filter)
@@ -68,20 +71,25 @@ export class UniverseService {
   }
 
   async createProgramme(data: any) {
-    if (!data?.universityId || !Types.ObjectId.isValid(data.universityId)) {
-      throw new BadRequestException('A valid university is required for a programme.');
+    const appliesToAll = data?.appliesToAllUniversities === true;
+    if (!appliesToAll && (!data?.universityId || !Types.ObjectId.isValid(data.universityId))) {
+      throw new BadRequestException('Select a university, or mark the programme as applying to all universities.');
     }
     return this.programmeModel.create({
       ...data,
       name: data?.name?.trim(),
-      universityId: new Types.ObjectId(data.universityId),
+      appliesToAllUniversities: appliesToAll,
+      universityId: appliesToAll ? undefined : new Types.ObjectId(data.universityId),
     });
   }
 
   async updateProgramme(id: string, data: any) {
     if (!Types.ObjectId.isValid(id)) throw new BadRequestException('Invalid programme id.');
-    const update = { ...data, ...(data?.name ? { name: data.name.trim() } : {}) };
-    if (update.universityId) {
+    const update: any = { ...data, ...(data?.name ? { name: data.name.trim() } : {}) };
+    if (data?.appliesToAllUniversities === true) {
+      update.appliesToAllUniversities = true;
+      update.universityId = null;
+    } else if (update.universityId) {
       if (!Types.ObjectId.isValid(update.universityId)) {
         throw new BadRequestException('Invalid university id.');
       }

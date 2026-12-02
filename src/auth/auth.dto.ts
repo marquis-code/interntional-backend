@@ -20,6 +20,8 @@ export class LoginDto {
   email: string;
   password: string;
   source?: 'intern' | 'universe';
+  /** Opaque token for a device the member chose to remember. */
+  deviceToken?: string;
 }
 
 export class SetupPasswordDto {

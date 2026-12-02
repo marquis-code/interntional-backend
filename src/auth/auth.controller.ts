@@ -18,8 +18,13 @@ export class AuthController {
   }
 
   @Post('login/verify-otp')
-  async verifyLoginOtp(@Body() body: { email: string; otp: string }) {
-    return this.authService.verifyLoginOtp(body.email, body.otp);
+  async verifyLoginOtp(@Body() body: { email: string; otp: string; rememberDevice?: boolean }) {
+    return this.authService.verifyLoginOtp(body.email, body.otp, body.rememberDevice === true);
+  }
+
+  @Post('login/revoke-device')
+  async revokeLoginDevice(@Body() body: { deviceToken?: string }) {
+    return this.authService.revokeTrustedDevice(body.deviceToken || '');
   }
 
   @Post('login/resend-otp')

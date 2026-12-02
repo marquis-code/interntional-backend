@@ -10,6 +10,7 @@ import {
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcrypt';
+import { createHash, randomBytes } from 'crypto';
 import { Types } from 'mongoose';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import type { Cache } from 'cache-manager';
@@ -23,6 +24,7 @@ const OTP_TTL_MS = 10 * 60 * 1000;
 const OTP_RESEND_COOLDOWN_MS = 30 * 1000;
 const OTP_RATE_WINDOW_MS = 10 * 60 * 1000;
 const OTP_MAX_PER_WINDOW = 5;
+const TRUSTED_DEVICE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 @Injectable()
 export class AuthService {
@@ -44,6 +46,75 @@ export class AuthService {
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       throw new BadRequestException('Please enter a valid email address.');
     }
+  }
+
+  private hashDeviceToken(token: string): string {
+    return createHash('sha256').update(token).digest('hex');
+  }
+
+  private buildAuthResponse(user: any) {
+    const payload = {
+      sub: user._id,
+      email: user.email,
+      role: user.role,
+      department: user.department,
+      permissions: user.permissions || [],
+    };
+
+    return {
+      access_token: this.jwtService.sign(payload),
+      user: {
+        id: user._id,
+        firstName: user.firstName,
+        lastName: user.lastName,
+        email: user.email,
+        role: user.role,
+        department: user.department,
+        permissions: user.permissions,
+      },
+    };
+  }
+
+  /**
+   * A remembered device gets an opaque 30-day bearer token. Only its SHA-256
+   * hash is stored, so a database leak cannot be replayed as a login.
+   */
+  private async issueTrustedDevice(user: any) {
+    const token = randomBytes(32).toString('hex');
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + TRUSTED_DEVICE_TTL_MS);
+
+    await this.usersService.addTrustedDevice(user._id.toString(), {
+      tokenHash: this.hashDeviceToken(token),
+      label: 'Member device',
+      createdAt: now,
+      lastUsedAt: now,
+      expiresAt,
+    });
+
+    return {
+      deviceToken: token,
+      deviceExpiresAt: expiresAt.toISOString(),
+    };
+  }
+
+  private async validateTrustedDevice(user: any, token: string): Promise<boolean> {
+    if (!token || typeof token !== 'string') return false;
+    const tokenHash = this.hashDeviceToken(token);
+    const valid = await this.usersService.hasValidTrustedDevice(
+      user._id.toString(),
+      tokenHash,
+    );
+    if (!valid) return false;
+
+    await this.usersService.touchTrustedDevice(user._id.toString(), tokenHash);
+    return true;
+  }
+
+  async revokeTrustedDevice(token: string) {
+    if (!token) return { success: true };
+    await this.usersService.removeTrustedDevice(this.hashDeviceToken(token));
+    return { success: true };
   }
 
   /**
@@ -131,7 +202,8 @@ export class AuthService {
         );
       }
 
-      if (programme.universityId?.toString() !== university._id.toString()) {
+      const appliesToAll = (programme as any).appliesToAllUniversities === true;
+      if (!appliesToAll && programme.universityId?.toString() !== university._id.toString()) {
         throw new BadRequestException(
           'The selected programme does not belong to the selected university. Please choose them again.',
         );
@@ -229,6 +301,17 @@ export class AuthService {
       throw new UnauthorizedException('Account is pending approval or rejected.');
     }
 
+    if (loginDto.deviceToken) {
+      const trusted = await this.validateTrustedDevice(user, loginDto.deviceToken);
+      if (trusted) {
+        await this.usersService.trackLogin(user._id.toString());
+        return {
+          ...this.buildAuthResponse(user),
+          trustedDevice: true,
+        };
+      }
+    }
+
     const isTestUser = normalizedEmail.startsWith('test_') && normalizedEmail.endsWith('@convo.com');
     if (!isTestUser) {
       await this.assertOtpSendAllowed(normalizedEmail);
@@ -264,7 +347,7 @@ export class AuthService {
     };
   }
 
-  async verifyLoginOtp(email: string, otp: string) {
+  async verifyLoginOtp(email: string, otp: string, rememberDevice = false) {
     const normalizedEmail = this.normalizeEmail(email);
     const otpKey = `login_otp_${normalizedEmail}`;
     const attemptsKey = `login_otp_attempts_${normalizedEmail}`;
@@ -292,25 +375,11 @@ export class AuthService {
     // Track login
     await this.usersService.trackLogin(user._id.toString());
 
-    const payload = {
-      sub: user._id,
-      email: user.email,
-      role: user.role,
-      department: user.department,
-      permissions: user.permissions || [],
-    };
+    const remembered = rememberDevice ? await this.issueTrustedDevice(user) : null;
 
     return {
-      access_token: this.jwtService.sign(payload),
-      user: {
-        id: user._id,
-        firstName: user.firstName,
-        lastName: user.lastName,
-        email: user.email,
-        role: user.role,
-        department: user.department,
-        permissions: user.permissions,
-      },
+      ...this.buildAuthResponse(user),
+      ...(remembered || {}),
     };
   }
 

@@ -85,12 +85,25 @@ a plan from the Subscription page.
 
 ## UniVerse university/programme catalogue
 
-The registration dropdown is backed by MongoDB. To repair test data and seed the
-accredited MLS university list:
+Universities and programmes are managed from **Admin → Universities / Programs**.
+The university picker is searchable.
 
-```bash
-$ node seed-universe-real.js --dry-run   # preview changes
-$ node seed-universe-real.js             # apply (writes a JSON backup first)
+A programme can be created for one university, or marked **“Applies to all
+universities”**. A global programme is stored once (`appliesToAllUniversities:
+true`) and appears exactly once for every university, so a programme such as
+BMLS does not need 300 duplicate rows. The API accepts a global programme during
+registration and validates it without a university mismatch.
+
+## Remembered login devices
+
+Members can tick **“Remember this device”** during login or OTP verification.
+After a valid OTP, the API issues a 30-day opaque device token; only its SHA-256
+hash is stored. A later login with that token and a correct password skips the
+email OTP. Tokens are revoked on logout, on password reset, and via:
+
+```http
+POST /api/v1/auth/login/revoke-device
+{ "deviceToken": "..." }
 ```
 
 ## Compile and run the project

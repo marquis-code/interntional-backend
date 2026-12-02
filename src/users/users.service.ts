@@ -43,7 +43,7 @@ export class UsersService {
 
   async updatePasswordAndActivate(id: string, passwordHash: string): Promise<UserDocument | null> {
     return this.userModel.findByIdAndUpdate(id, {
-      $set: { passwordHash },
+      $set: { passwordHash, trustedDevices: [] },
       $unset: { setupPasswordToken: 1, setupPasswordExpires: 1 }
     }, { new: true }).exec();
   }
@@ -312,6 +312,41 @@ export class UsersService {
       $set: { lastLoginAt: new Date() },
       $inc: { loginCount: 1 },
     }).exec();
+  }
+
+  async addTrustedDevice(userId: string, device: any): Promise<void> {
+    await this.userModel.updateOne(
+      { _id: userId },
+      { $pull: { trustedDevices: { expiresAt: { $lte: new Date() } } } },
+    ).exec();
+    await this.userModel.updateOne(
+      { _id: userId },
+      { $push: { trustedDevices: { $each: [device], $slice: -5 } } },
+    ).exec();
+  }
+
+  async hasValidTrustedDevice(userId: string, tokenHash: string): Promise<boolean> {
+    const count = await this.userModel.countDocuments({
+      _id: userId,
+      trustedDevices: {
+        $elemMatch: { tokenHash, expiresAt: { $gt: new Date() } },
+      },
+    }).exec();
+    return count > 0;
+  }
+
+  async touchTrustedDevice(userId: string, tokenHash: string): Promise<void> {
+    await this.userModel.updateOne(
+      { _id: userId, 'trustedDevices.tokenHash': tokenHash },
+      { $set: { 'trustedDevices.$.lastUsedAt': new Date() } },
+    ).exec();
+  }
+
+  async removeTrustedDevice(tokenHash: string): Promise<void> {
+    await this.userModel.updateMany(
+      { 'trustedDevices.tokenHash': tokenHash },
+      { $pull: { trustedDevices: { tokenHash } } },
+    ).exec();
   }
 
   async activateSubscription(userId: string, subscriptionId: string, durationMonths: number, authCode?: string): Promise<UserDocument> {

@@ -110,6 +110,24 @@ export class User {
   @Prop({ default: 0 })
   loginCount: number;
 
+  /**
+   * Hashed, expiring device tokens that let a member skip email OTP on a
+   * device they explicitly chose to remember.
+   */
+  @Prop({
+    type: [
+      {
+        tokenHash: String,
+        label: String,
+        createdAt: Date,
+        lastUsedAt: Date,
+        expiresAt: Date,
+      },
+    ],
+    default: [],
+  })
+  trustedDevices: any[];
+
   // -- International Specific Fields --
   @Prop({ required: false })
   country: string;

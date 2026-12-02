@@ -28,7 +28,11 @@ export class Programme {
   department: string;
 
   @Prop({ type: Types.ObjectId, ref: 'University' })
-  universityId: Types.ObjectId;
+  universityId?: Types.ObjectId;
+
+  /** When true, this programme is valid for every university. */
+  @Prop({ default: false })
+  appliesToAllUniversities: boolean;
 
   @Prop({ default: 'active' })
   status: string;
