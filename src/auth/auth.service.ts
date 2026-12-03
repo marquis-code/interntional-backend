@@ -229,14 +229,14 @@ export class AuthService {
         'OTHER_PROFESSIONAL',
       ],
     };
-    const verificationDocumentType = (registerDto.verificationDocumentType || '').trim();
+    const providedDocumentType = (registerDto.verificationDocumentType || '').trim();
+    // Older deployed clients did not send a document type yet. Accept them with
+    // an "Other" label instead of blocking the application; the admin can still
+    // review the uploaded file manually. New clients send the real type.
+    const verificationDocumentType =
+      providedDocumentType || (source === 'universe' ? 'OTHER' : 'OTHER_PROFESSIONAL');
 
-    if (!verificationDocumentType) {
-      throw new BadRequestException(
-        'Please select the type of verification document you uploaded.',
-      );
-    }
-    if (!allowedDocumentTypes[source].includes(verificationDocumentType)) {
+    if (providedDocumentType && !allowedDocumentTypes[source].includes(providedDocumentType)) {
       throw new BadRequestException('Please select a valid verification document type.');
     }
 
